@@ -92,10 +92,26 @@ CREATE TABLE lab_monitor_keys (
     expires_at TIMESTAMPTZ NOT NULL,
     revoked_at TIMESTAMPTZ
 );
--- 漏れた共有鍵は、ハッシュだけを残して失効させる（平文は残さない）
+-- 漏れた共有鍵は、事前計算したハッシュだけを残して失効させる（平文は init.sql にも表にも残さない）
 INSERT INTO lab_monitor_keys (label, key_sha256, created_at, expires_at, revoked_at) VALUES
-    ('shared-2021 (leaked)', encode(sha256(convert_to('demo-monitor-shared-2021', 'UTF8')), 'hex'),
+    ('shared-2021 (leaked)', 'ace238afe9efa5c3c858ddf3e7fb1a152be4dfd51944f17befaab79ac66fa381',
      '2021-04-01 00:00+09', '2099-12-31 00:00+09', now());
+
+-- 層2・層3：監視の鍵の照合は関数経由で行い、lab_monitor に鍵ハッシュ一覧を読ませない
+CREATE FUNCTION lab_verify_monitor_key(p_sha256 TEXT) RETURNS BOOLEAN
+    LANGUAGE sql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM lab_monitor_keys
+        WHERE key_sha256 = p_sha256
+          AND revoked_at IS NULL
+          AND expires_at > now()
+    );
+$$;
+REVOKE ALL ON FUNCTION lab_verify_monitor_key(TEXT) FROM PUBLIC;
 
 -- 層3：監視に要るのは件数だけ（ビューの持ち主の権限で集計し、監視のロールに元の表を読ませない）
 CREATE VIEW lab_monitor_metrics AS
@@ -119,7 +135,7 @@ GRANT USAGE ON SEQUENCE lab_charges_charge_id_seq TO lab_app;
 GRANT INSERT ON lab_error_logs TO lab_app;
 GRANT USAGE ON SEQUENCE lab_error_logs_log_id_seq TO lab_app;
 
--- 層3：旧環境の監視システムは、集計のビュー・エラーの種類の列・鍵の判定に要る列だけ
+-- 層3：旧環境の監視システムは、集計のビュー・エラーの種類の列・鍵の照合関数だけ
 GRANT SELECT ON lab_monitor_metrics TO lab_monitor;
 GRANT SELECT (log_id, source, error_code, card_last4, created_at) ON lab_error_logs TO lab_monitor;
-GRANT SELECT (key_sha256, expires_at, revoked_at) ON lab_monitor_keys TO lab_monitor;
+GRANT EXECUTE ON FUNCTION lab_verify_monitor_key(TEXT) TO lab_monitor;

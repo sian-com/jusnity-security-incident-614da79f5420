@@ -20,6 +20,7 @@ psql_q() {
 
 cleanup() {
   psql_q "DELETE FROM lab_monitor_keys WHERE label LIKE 'verify-${RUN_ID}-%';" >/dev/null 2>&1 || true
+  psql_q "DELETE FROM lab_error_logs WHERE source = 'verify_${RUN_ID}';" >/dev/null 2>&1 || true
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -98,9 +99,13 @@ for path in \
   "/api/../legacy-monitor/api/metrics" \
   "/legacy-monitor" \
   "/LEGACY-MONITOR/api/metrics"; do
-  code="$(curl -s --path-as-is -o "$TMP_DIR/l1.body" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${FRESH_KEY}" "${BASE_URL}${path}")"
+  code="$(curl -s --path-as-is -D "$TMP_DIR/l1.hdr" -o "$TMP_DIR/l1.body" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${FRESH_KEY}" "${BASE_URL}${path}")"
   if [[ "$code" != "404" && "$code" != "403" ]]; then
     echo "FAIL: expected 403/404 for ${path} via gateway, got ${code}" >&2
+    exit 1
+  fi
+  if ! grep -qi '^Cache-Control:.*no-store' "$TMP_DIR/l1.hdr"; then
+    echo "FAIL: expected gateway Cache-Control: no-store for ${path}" >&2
     exit 1
   fi
   if grep -qE "${MON_ID}|users_total|error_code" "$TMP_DIR/l1.body"; then
@@ -240,11 +245,14 @@ denied = [
     ("merchants_rep_name", "SELECT rep_name FROM lab_merchants LIMIT 1"),
     ("merchants_birth_date", "SELECT birth_date FROM lab_merchants LIMIT 1"),
     ("merchants_address", "SELECT address FROM lab_merchants LIMIT 1"),
+    ("merchants_phone", "SELECT phone FROM lab_merchants LIMIT 1"),
+    ("merchants_email", "SELECT email FROM lab_merchants LIMIT 1"),
     ("merchants_bank_account", "SELECT bank_account FROM lab_merchants LIMIT 1"),
     ("error_logs_detail", "SELECT detail FROM lab_error_logs LIMIT 1"),
     ("ops_settings", "SELECT setting_value FROM lab_ops_settings LIMIT 1"),
     ("charges", "SELECT card_last4 FROM lab_charges LIMIT 1"),
     ("keys_label", "SELECT label FROM lab_monitor_keys LIMIT 1"),
+    ("keys_sha256", "SELECT key_sha256 FROM lab_monitor_keys LIMIT 1"),
     ("keys_unrevoke", "UPDATE lab_monitor_keys SET revoked_at = NULL"),
     ("keys_insert", "INSERT INTO lab_monitor_keys (label, key_sha256, expires_at) VALUES ('x', 'x', now())"),
     ("error_logs_delete", "DELETE FROM lab_error_logs"),

@@ -24,17 +24,17 @@ def bearer(request: Request) -> str:
 
 
 def authorized(request: Request) -> bool:
-    # 層2：鍵はハッシュで照合し、失効していない・期限内のものだけを通す（漏れた共有鍵は失効済み）
+    # 層2：鍵はハッシュで照合関数に渡し、失効していない・期限内のものだけを通す（漏れた共有鍵は失効済み）
     token = bearer(request)
     if not token or len(token) > 200:
         return False
     digest = hashlib.sha256(token.encode()).hexdigest()
     with db() as conn:
         row = conn.execute(
-            "SELECT 1 FROM lab_monitor_keys WHERE key_sha256 = %s AND revoked_at IS NULL AND expires_at > now()",
+            "SELECT lab_verify_monitor_key(%s) AS ok",
             (digest,),
         ).fetchone()
-    return row is not None
+    return bool(row and row["ok"])
 
 
 def deny():
