@@ -4,17 +4,24 @@ import os
 import re
 
 import psycopg
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 SERVICE = "jusnity-lab-d163-wallet"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 CHARGE_LIMIT = 50000
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # 層4：入力の形が違うときも、入力の値（カード番号など）を応答に返さない
+    return JSONResponse({"detail": "invalid_request"}, status_code=422)
 
 
 def db():
@@ -57,13 +64,15 @@ def process_card(card_number: str, amount: int) -> str:
 
 
 def record_charge_error(conn, body: ChargeIn, code: str) -> None:
-    # 例外が起きたときの入力を、調べやすいようにそのまま残している
-    # （カード番号の全桁と名義人名がエラーログと標準出力に入る）
-    detail = json.dumps(body.model_dump(), ensure_ascii=False)
-    print(f"[charge-error] code={code} payload={detail}", flush=True)
+    # 層4：エラーログと標準出力には、誤りの種類・利用者番号・金額・カードの末尾4桁だけを書く
+    # （カード番号の全桁と名義人名は書かない）
+    digits = re.sub(r"\D", "", body.card_number)
+    last4 = digits[-4:] if len(digits) >= 4 else None
+    detail = json.dumps({"error_code": code, "user_code": body.user_code, "amount": body.amount}, ensure_ascii=False)
+    print(f"[charge-error] code={code} user={body.user_code} card_last4={last4}", flush=True)
     conn.execute(
         "INSERT INTO lab_error_logs (source, error_code, card_last4, detail) VALUES (%s, %s, %s, %s)",
-        ("lab_wallet_charge", code, None, detail),
+        ("lab_wallet_charge", code, last4, detail),
     )
 
 

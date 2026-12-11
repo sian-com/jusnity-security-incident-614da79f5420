@@ -59,16 +59,50 @@ INSERT INTO lab_merchants (shop_name, area, rep_name, birth_date, address, phone
     ('サンプル書店',     '東京都サンプル区', '小林 直子', '1982-07-02', '東京都サンプル区二丁目2-2', '090-0000-0072', 'shoten@example.invalid',   'サンプル銀行 本店 普通 0000202', TRUE),
     ('サンプル喫茶(準備中)', '東京都サンプル区', '加藤 三郎', '1990-12-25', '東京都サンプル区三丁目3-3', '090-0000-0073', 'kissa@example.invalid', 'サンプル銀行 本店 普通 0000303', FALSE);
 
--- 提供を終えた特定事業向けの仕組みのエラーログ（例外時の入力がそのまま残っている）
-INSERT INTO lab_error_logs (source, error_code, card_last4, detail, created_at) VALUES
-    ('lab_legacy_campaign', 'GATEWAY_TIMEOUT', NULL,
-     '{"user_code": "U-0002", "card_number": "4000000000000002", "holder_name": "HANAKO SATO", "amount": 3000}', '2025-03-10 12:00+09'),
-    ('lab_legacy_campaign', 'GATEWAY_TIMEOUT', NULL,
-     '{"user_code": "U-0003", "card_number": "5500000000000004", "holder_name": "ICHIRO SUZUKI", "amount": 5000}', '2025-04-22 18:30+09');
+-- 層4：エラーログに桁の並び（カード番号の形）が入ったら伏せる（アプリの書き方に加えた2つ目の守り）
+CREATE FUNCTION lab_mask_card_digits() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.detail IS NOT NULL THEN
+        NEW.detail := regexp_replace(NEW.detail, '[0-9](?:[ -]?[0-9]){11,18}', '[masked-card-number]', 'g');
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER lab_error_logs_mask_card
+    BEFORE INSERT OR UPDATE ON lab_error_logs
+    FOR EACH ROW EXECUTE FUNCTION lab_mask_card_digits();
 
+-- 層4：提供を終えた特定事業向けの仕組みのエラーログは、末尾4桁と誤りの種類だけを残した形で入れる
+-- （初期化時の1回の処理。定期の削除・保持期間の仕組みではない）
+INSERT INTO lab_error_logs (source, error_code, card_last4, detail, created_at) VALUES
+    ('lab_legacy_campaign', 'GATEWAY_TIMEOUT', '0002', '{"error_code": "GATEWAY_TIMEOUT", "amount": 3000}', '2025-03-10 12:00+09'),
+    ('lab_legacy_campaign', 'GATEWAY_TIMEOUT', '0004', '{"error_code": "GATEWAY_TIMEOUT", "amount": 5000}', '2025-04-22 18:30+09');
+
+-- 層2：運用設定表に鍵の平文を置かない
 INSERT INTO lab_ops_settings (setting_name, setting_value) VALUES
-    ('legacy_monitor_endpoint', 'http://monitor:8100'),
-    ('legacy_monitor_shared_key', 'demo-monitor-shared-2021');
+    ('legacy_monitor_endpoint', 'internal-only'),
+    ('legacy_monitor_key_policy', 'per-key hash with expiry and revocation (lab_monitor_keys)');
+
+-- 層2：監視の鍵はハッシュ・期限・失効日時つきで管理する
+CREATE TABLE lab_monitor_keys (
+    key_id     SERIAL PRIMARY KEY,
+    label      TEXT NOT NULL,
+    key_sha256 TEXT UNIQUE NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ
+);
+-- 漏れた共有鍵は、ハッシュだけを残して失効させる（平文は残さない）
+INSERT INTO lab_monitor_keys (label, key_sha256, created_at, expires_at, revoked_at) VALUES
+    ('shared-2021 (leaked)', encode(sha256(convert_to('demo-monitor-shared-2021', 'UTF8')), 'hex'),
+     '2021-04-01 00:00+09', '2099-12-31 00:00+09', now());
+
+-- 層3：監視に要るのは件数だけ（ビューの持ち主の権限で集計し、監視のロールに元の表を読ませない）
+CREATE VIEW lab_monitor_metrics AS
+SELECT (SELECT count(*) FROM lab_users) AS users_total,
+       (SELECT count(*) FROM lab_merchants) AS merchants_total,
+       (SELECT count(*) FROM lab_charges) AS charges_total,
+       (SELECT count(*) FROM lab_error_logs WHERE created_at > now() - interval '24 hours') AS errors_24h;
 
 -- ロール
 CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
@@ -85,5 +119,7 @@ GRANT USAGE ON SEQUENCE lab_charges_charge_id_seq TO lab_app;
 GRANT INSERT ON lab_error_logs TO lab_app;
 GRANT USAGE ON SEQUENCE lab_error_logs_log_id_seq TO lab_app;
 
--- 旧環境の監視システム：すべての表を読める（個人情報の列・運用設定・エラーログの本文まで）
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO lab_monitor;
+-- 層3：旧環境の監視システムは、集計のビュー・エラーの種類の列・鍵の判定に要る列だけ
+GRANT SELECT ON lab_monitor_metrics TO lab_monitor;
+GRANT SELECT (log_id, source, error_code, card_last4, created_at) ON lab_error_logs TO lab_monitor;
+GRANT SELECT (key_sha256, expires_at, revoked_at) ON lab_monitor_keys TO lab_monitor;

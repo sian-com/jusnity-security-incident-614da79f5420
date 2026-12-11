@@ -1,5 +1,5 @@
 """教材用の「旧環境に残った監視システム」。架空データだけを扱う。"""
-import hmac
+import hashlib
 import os
 
 import psycopg
@@ -8,10 +8,8 @@ from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 
 SERVICE = "jusnity-lab-d163-legacy-monitor"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
-# 運用システムの設定表と同じ値を、期限も失効もない共有の鍵として使っている
-SHARED_KEY = os.environ.get("MONITOR_SHARED_KEY", "")
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -26,8 +24,17 @@ def bearer(request: Request) -> str:
 
 
 def authorized(request: Request) -> bool:
+    # 層2：鍵はハッシュで照合し、失効していない・期限内のものだけを通す（漏れた共有鍵は失効済み）
     token = bearer(request)
-    return bool(SHARED_KEY) and hmac.compare_digest(token.encode(), SHARED_KEY.encode())
+    if not token or len(token) > 200:
+        return False
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM lab_monitor_keys WHERE key_sha256 = %s AND revoked_at IS NULL AND expires_at > now()",
+            (digest,),
+        ).fetchone()
+    return row is not None
 
 
 def deny():
@@ -47,36 +54,12 @@ def metrics(request: Request):
         return deny()
     with db() as conn:
         row = conn.execute(
-            "SELECT (SELECT count(*) FROM lab_users) AS users_total,"
-            " (SELECT count(*) FROM lab_merchants) AS merchants_total,"
-            " (SELECT count(*) FROM lab_charges) AS charges_total,"
-            " (SELECT count(*) FROM lab_error_logs WHERE created_at > now() - interval '24 hours') AS errors_24h"
+            "SELECT users_total, merchants_total, charges_total, errors_24h FROM lab_monitor_metrics"
         ).fetchone()
     return row
 
 
-@app.get("/api/recent-users")
-def recent_users(request: Request):
-    if not authorized(request):
-        return deny()
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT user_code, full_name, phone, email, registered_at FROM lab_users"
-            " ORDER BY registered_at DESC LIMIT 50"
-        ).fetchall()
-    return {"items": rows}
-
-
-@app.get("/api/merchants")
-def merchants(request: Request):
-    if not authorized(request):
-        return deny()
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT shop_name, rep_name, birth_date, address, phone, email, bank_account FROM lab_merchants"
-            " ORDER BY merchant_id"
-        ).fetchall()
-    return {"items": rows}
+# 層3：利用者・加盟店の個人情報を返す画面は監視に要らないため置かない
 
 
 @app.get("/api/error-logs")
@@ -85,7 +68,7 @@ def error_logs(request: Request):
         return deny()
     with db() as conn:
         rows = conn.execute(
-            "SELECT log_id, source, error_code, card_last4, detail, created_at FROM lab_error_logs"
+            "SELECT log_id, source, error_code, card_last4, created_at FROM lab_error_logs"
             " ORDER BY log_id DESC LIMIT 50"
         ).fetchall()
     return {"items": rows}
